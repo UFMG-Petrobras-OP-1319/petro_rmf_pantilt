@@ -13,6 +13,8 @@
 //   zoom_camera_cmd  std_msgs/Float64     optical zoom factor (1.0 = no magnification), sent
 //                                         with the joint setpoints; converted to ISAPI units
 //   ~/joint_states   sensor_msgs/JointState  (published) pan_joint/tilt_joint read back from the camera
+//   home_on_drive_topic geometry_msgs/Twist (optional) base drive command; the first motion
+//                    after an aimed (non-home pan/tilt or zoom) joint target sends the PTZ home
 //
 // The joint topics speak the same joint space as the simulated robot model, so the fleet
 // and the robot controller drive and check the real gimbal exactly as they do in
@@ -107,10 +109,22 @@ public:
         home_pan_rad_ = declare_parameter<double>("home_pan_rad", 0.0);
         home_tilt_rad_ = declare_parameter<double>("home_tilt_rad", 0.0);
         home_zoom_ = declare_parameter<double>("home_zoom", 1.0);
-        if (declare_parameter<bool>("auto_home_on_start", false))
+        // Queue one home move as soon as the first fresh position/zoom feedback
+        // arrives after this node starts. Needs the extended API and status polling.
+        auto_home_pending_ = declare_parameter<bool>("auto_home_on_start", false);
+        if (auto_home_pending_ && joint_absolute_api_ != "extended")
         {
-            throw std::invalid_argument(
-                "auto_home_on_start must remain false; use the explicit return_home service");
+            throw std::invalid_argument("auto_home_on_start requires joint_absolute_api extended");
+        }
+        // Return home when the robot drives off after an aimed inspection. Empty disables
+        // it. Armed by any joint target off home (fleet pan/tilt or zoom, joint_absolute),
+        // fired once by the first drive command above the thresholds on this Twist topic.
+        home_on_drive_topic_ = declare_parameter<std::string>("home_on_drive_topic", "");
+        home_on_drive_linear_ = declare_parameter<double>("home_on_drive_linear", 0.05);
+        home_on_drive_angular_ = declare_parameter<double>("home_on_drive_angular", 0.1);
+        if (!home_on_drive_topic_.empty() && joint_absolute_api_ != "extended")
+        {
+            throw std::invalid_argument("home_on_drive_topic requires joint_absolute_api extended");
         }
         // Position feedback: how often to ask the camera where it is. 0 disables it.
         status_rate_ = declare_parameter<double>("status_rate", 5.0);
@@ -169,41 +183,16 @@ public:
         {
             bridge_timer_ = create_wall_timer(50ms, [this] { send_joint_target(); });
         }
+        if (!home_on_drive_topic_.empty())
+        {
+            drive_sub_ = create_subscription<geometry_msgs::msg::Twist>(
+                home_on_drive_topic_, 10,
+                [this](const geometry_msgs::msg::Twist::SharedPtr msg) { on_drive(*msg); });
+        }
         return_home_service_ = create_service<std_srvs::srv::Trigger>(
             "~/return_home", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                                      std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
-                if (joint_absolute_api_ != "extended" || !fresh_position())
-                {
-                    response->success = false;
-                    response->message = "extended API and fresh position/zoom feedback are required";
-                    return;
-                }
-                hk_camera::IsapiPosition target;
-                try
-                {
-                    target = hk_camera::joints_to_isapi(
-                        {home_pan_rad_, home_tilt_rad_}, mapping_, home_zoom_);
-                }
-                catch (const std::exception &error)
-                {
-                    response->success = false;
-                    response->message = error.what();
-                    return;
-                }
-                if (!hk_camera::pan_path_is_safe(measured_->azimuth_deg, target.azimuth_deg,
-                                                 mapping_.limits))
-                {
-                    response->success = false;
-                    response->message = "home pan path crosses the camera wrap gap";
-                    return;
-                }
-                pan_target_ = home_pan_rad_;
-                tilt_target_ = home_tilt_rad_;
-                target_zoom_ = home_zoom_;
-                commanded_zoom_ = home_zoom_;
-                target_pending_ = true;
-                response->success = true;
-                response->message = "home target accepted; monitor stamped joint_position for arrival";
+                response->success = queue_home(response->message);
             });
 
         if (status_rate_ > 0.0)
@@ -214,6 +203,11 @@ public:
                 "~/joint_position", 10);
             status_timer_ = create_wall_timer(
                 std::chrono::duration<double>(1.0 / status_rate_), [this] { poll_status(); });
+        }
+
+        if (auto_home_pending_ && status_rate_ <= 0.0)
+        {
+            throw std::invalid_argument("auto_home_on_start requires status_rate > 0");
         }
 
         RCLCPP_INFO(get_logger(), "PTZ control endpoint: %s", base_url_.c_str());
@@ -248,6 +242,75 @@ public:
     }
 
 private:
+    // Queue the saved home pose as one atomic absoluteEx move. Returns false, with
+    // the reason in message, when the move cannot be sent safely.
+    bool queue_home(std::string &message)
+    {
+        if (joint_absolute_api_ != "extended" || !fresh_position())
+        {
+            message = "extended API and fresh position/zoom feedback are required";
+            return false;
+        }
+        hk_camera::IsapiPosition target;
+        try
+        {
+            target = hk_camera::joints_to_isapi({home_pan_rad_, home_tilt_rad_}, mapping_, home_zoom_);
+        }
+        catch (const std::exception &error)
+        {
+            message = error.what();
+            return false;
+        }
+        if (!hk_camera::pan_path_is_safe(measured_->azimuth_deg, target.azimuth_deg,
+                                         mapping_.limits))
+        {
+            message = "home pan path crosses the camera wrap gap";
+            return false;
+        }
+        pan_target_ = home_pan_rad_;
+        tilt_target_ = home_tilt_rad_;
+        target_zoom_ = home_zoom_;
+        // Home also ends an inspection zoom: later joint moves keep home_zoom, not the
+        // zoom the last pan_tilt_inspection asked for.
+        commanded_zoom_ = home_zoom_;
+        target_pending_ = true;
+        message = "home target accepted; monitor stamped joint_position for arrival";
+        return true;
+    }
+
+    void on_drive(const geometry_msgs::msg::Twist &msg)
+    {
+        if (!home_on_drive_armed_)
+        {
+            return;
+        }
+        const double linear = std::hypot(msg.linear.x, msg.linear.y);
+        if (linear < home_on_drive_linear_ && std::abs(msg.angular.z) < home_on_drive_angular_)
+        {
+            return;
+        }
+        std::string message;
+        if (queue_home(message))
+        {
+            home_on_drive_armed_ = false;
+            RCLCPP_INFO(get_logger(), "Robot is driving: returning the PTZ home");
+        }
+        else
+        {
+            // Stay armed and retry on the next drive command
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                                 "Robot is driving but the PTZ home was refused: %s",
+                                 message.c_str());
+        }
+    }
+
+    bool is_home(const hk_camera::JointPosition &joints) const
+    {
+        constexpr double kTolerance = 0.02;
+        return std::abs(std::remainder(joints.pan_rad - home_pan_rad_, 2.0 * M_PI)) < kTolerance &&
+               std::abs(joints.tilt_rad - home_tilt_rad_) < kTolerance;
+    }
+
     void on_cmd_vel(const geometry_msgs::msg::Twist &msg)
     {
         // Positive means pan right and tilt up, matching the ISAPI sign convention
@@ -429,9 +492,12 @@ private:
         target_pending_ = false;
 
         // absoluteZoom is required in the request: use the zoom asked for now, else the
-        // last one commanded through the bridge, else keep the zoom the camera is at
-        const double zoom = target_zoom_.value_or(
-            commanded_zoom_.value_or(measured_ ? measured_->zoom : 1.0));
+        // last one commanded through the bridge, else keep the zoom the camera is at.
+        // Clamped so a zoom read back past zoom_max (teleop digital zoom) cannot make
+        // joints_to_isapi refuse the whole pan/tilt move.
+        const double zoom = hk_camera::clamp_zoom(
+            target_zoom_.value_or(commanded_zoom_.value_or(measured_ ? measured_->zoom : 1.0)),
+            mapping_.limits.zoom_min, mapping_.limits.zoom_max);
         hk_camera::IsapiPosition position;
         try
         {
@@ -455,6 +521,11 @@ private:
         target_zoom_.reset();
         if (put(base_url_ + endpoint, body))
         {
+            if (!home_on_drive_topic_.empty())
+            {
+                home_on_drive_armed_ =
+                    !is_home(joints) || std::abs(position.zoom - home_zoom_) > 0.05;
+            }
             RCLCPP_INFO(get_logger(),
                         "Joint move: pan %.3f rad, tilt %.3f rad -> azimuth %.1f deg, "
                         "elevation %.1f deg, zoom %.1fx",
@@ -517,6 +588,22 @@ private:
         position_msg.vector.y = joints.tilt_rad;
         position_msg.vector.z = position->zoom;
         joint_position_pub_->publish(position_msg);
+
+        if (auto_home_pending_)
+        {
+            // One attempt only: never keep retrying or re-home after a reconnect.
+            auto_home_pending_ = false;
+            std::string message;
+            if (queue_home(message))
+            {
+                RCLCPP_INFO(get_logger(), "Startup home: pan %.3f rad, tilt %.3f rad, zoom %.1f",
+                            home_pan_rad_, home_tilt_rad_, home_zoom_);
+            }
+            else
+            {
+                RCLCPP_ERROR(get_logger(), "Startup home refused: %s", message.c_str());
+            }
+        }
     }
 
     static std::string absolute_body(const hk_camera::IsapiPosition &position)
@@ -652,6 +739,12 @@ private:
     double home_pan_rad_;
     double home_tilt_rad_;
     double home_zoom_;
+    bool auto_home_pending_{false};
+    std::string home_on_drive_topic_;
+    double home_on_drive_linear_{0.05};
+    double home_on_drive_angular_{0.1};
+    bool home_on_drive_armed_{false};
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr drive_sub_;
     hk_camera::JointMapping mapping_;
 
     CURL *curl_{nullptr};

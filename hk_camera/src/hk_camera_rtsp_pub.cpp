@@ -5,14 +5,19 @@
 // Use the hk_camera node for industrial cameras (MV-CS / MV-CA and similar).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
+#include "curl/curl.h"
 #include "opencv2/opencv.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/image.hpp"
+#include "sensor_msgs/msg/compressed_image.hpp"
 #include "hk_camera_interfaces/srv/take_photo.hpp"
 #include <cv_bridge/cv_bridge.hpp>
 #include <image_transport/image_transport.hpp>
@@ -87,6 +92,25 @@ std::string mask_password(const std::string &url)
     }
     return url.substr(0, colon + 1) + "****" + url.substr(at);
 }
+
+size_t collect_bytes(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    auto *body = static_cast<std::vector<uchar> *>(userdata);
+    body->insert(body->end(), ptr, ptr + size * nmemb);
+    return size * nmemb;
+}
+
+bool has_jpeg_extension(const std::string &path)
+{
+    const auto dot = path.rfind('.');
+    if (dot == std::string::npos)
+    {
+        return false;
+    }
+    std::string ext = path.substr(dot + 1);
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    return ext == "jpg" || ext == "jpeg";
+}
 } // namespace
 
 class RtspCameraNode : public rclcpp::Node
@@ -127,6 +151,41 @@ public:
         max_reconnect_delay_s_ = declare_parameter<double>("max_reconnect_delay", 60.0);
         // 0 means publish at full speed, following the camera's own frame rate
         publish_rate_ = declare_parameter<double>("publish_rate", 0.0);
+        // Scale every frame to output_width x output_height before publishing (after the
+        // flip). 0 for either keeps the stream's own size. The camera substream only
+        // offers 352x240, 640x480 and 704x480, so any other size is made here.
+        output_width_ = declare_parameter<int>("output_width", 0);
+        output_height_ = declare_parameter<int>("output_height", 0);
+        // false: publish only <topic>/compressed (JPEG encoded here) and never the raw
+        // image, which at 640x480 bgr8 and 5 Hz is ~4.6 MB/s over Wi-Fi/Zenoh.
+        // take_photo still saves the decoded, uncompressed frame either way.
+        publish_raw_ = declare_parameter<bool>("publish_raw", true);
+        jpeg_quality_ = std::clamp(static_cast<int>(declare_parameter<int>("jpeg_quality", 80)), 1, 100);
+        if (output_width_ > 0 && output_height_ > 0)
+        {
+            RCLCPP_INFO(get_logger(), "Resizing every frame to %dx%d", output_width_, output_height_);
+        }
+        // Where take_photo gets its picture. "stream": the newest decoded RTSP frame
+        // (published resolution). "isapi": a JPEG snapshot the camera takes at the moment
+        // of the request (GET /ISAPI/Streaming/channels/<photo_channel>/picture), full
+        // resolution on the main stream 101 and independent of the RTSP pipeline.
+        photo_source_ = declare_parameter<std::string>("photo_source", "stream");
+        if (photo_source_ != "stream" && photo_source_ != "isapi")
+        {
+            throw std::invalid_argument("photo_source must be stream or isapi");
+        }
+        photo_channel_ = declare_parameter<int>("photo_channel", 101);
+        http_port_ = declare_parameter<int>("http_port", 80);
+        photo_timeout_ = declare_parameter<double>("photo_timeout", 5.0);
+        // On an ISAPI failure, save the newest stream frame instead of failing the photo
+        photo_fallback_to_stream_ = declare_parameter<bool>("photo_fallback_to_stream", true);
+        if (photo_source_ == "isapi")
+        {
+            curl_global_init(CURL_GLOBAL_DEFAULT);
+            RCLCPP_INFO(get_logger(), "take_photo uses ISAPI snapshots of channel %d%s",
+                        photo_channel_,
+                        photo_fallback_to_stream_ ? " (stream frame on failure)" : "");
+        }
 
         if (rtsp_url_.empty())
         {
@@ -139,7 +198,21 @@ public:
         setenv("OPENCV_FFMPEG_CAPTURE_OPTIONS",
                use_tcp_ ? "rtsp_transport;tcp" : "rtsp_transport;udp", 1);
 
-        publisher_ = image_transport::create_publisher(this, "hk_camera/rgb");
+        if (publish_raw_)
+        {
+            publisher_ = image_transport::create_publisher(this, "hk_camera/rgb");
+        }
+        else
+        {
+            // Same name image_transport would use: resolve (and remap) the base topic,
+            // then append /compressed, so remapping hk_camera/rgb still moves it.
+            const std::string compressed_topic =
+                get_node_topics_interface()->resolve_topic_name("hk_camera/rgb") + "/compressed";
+            compressed_publisher_ =
+                create_publisher<sensor_msgs::msg::CompressedImage>(compressed_topic, rclcpp::QoS(5));
+            RCLCPP_INFO(get_logger(), "Publishing only %s (JPEG quality %d), no raw image",
+                        compressed_topic.c_str(), jpeg_quality_);
+        }
 
         // Writes the most recent published frame to disk on demand. The frame is already
         // decoded and flipped here, so a photo costs no extra connection to the camera and
@@ -151,7 +224,7 @@ public:
 
         if (publish_rate_ > 0.0)
         {
-            rate_ = std::make_unique<rclcpp::Rate>(publish_rate_);
+            publish_period_ = std::chrono::duration<double>(1.0 / publish_rate_);
         }
 
         RCLCPP_INFO(get_logger(), "RTSP URL: %s", mask_password(rtsp_url_).c_str());
@@ -178,8 +251,29 @@ public:
                 continue;
             }
 
+            // Read every frame the camera sends, even the ones not published: frames
+            // left unread queue up in FFmpeg and the socket, and every later image (and
+            // take_photo) would then show the scene seconds late.
+            if (!capture_.grab())
+            {
+                RCLCPP_WARN(get_logger(), "Failed to read a frame, reconnecting...");
+                capture_.release();
+                last_frame_.release();
+                sleep_for_reconnect();
+                continue;
+            }
+            const auto grabbed_at = std::chrono::steady_clock::now();
+            if (publish_period_.count() > 0.0 && grabbed_at < next_publish_)
+            {
+                rclcpp::spin_some(get_node_base_interface());
+                continue;
+            }
+            next_publish_ = std::max(next_publish_ + std::chrono::duration_cast<
+                                         std::chrono::steady_clock::duration>(publish_period_),
+                                     grabbed_at);
+
             cv::Mat image;
-            if (!capture_.read(image) || image.empty())
+            if (!capture_.retrieve(image) || image.empty())
             {
                 RCLCPP_WARN(get_logger(), "Failed to read a frame, reconnecting...");
                 capture_.release();
@@ -200,20 +294,37 @@ public:
                 cv::flip(image, flipped_, flip_code_);
                 frame.image = flipped_;
             }
+            if (output_width_ > 0 && output_height_ > 0 &&
+                (frame.image.cols != output_width_ || frame.image.rows != output_height_))
+            {
+                // INTER_AREA: least aliasing when shrinking; separate buffer, no aliasing
+                cv::resize(frame.image, resized_, cv::Size(output_width_, output_height_), 0, 0,
+                           cv::INTER_AREA);
+                frame.image = resized_;
+            }
             frame.header.stamp = now();
-            publisher_.publish(frame.toImageMsg());
+            if (publish_raw_)
+            {
+                publisher_.publish(frame.toImageMsg());
+            }
+            else if (compressed_publisher_->get_subscription_count() > 0)
+            {
+                // Encode only while someone listens; take_photo needs no subscriber
+                auto msg = std::make_unique<sensor_msgs::msg::CompressedImage>();
+                msg->header = frame.header;
+                msg->format = "bgr8; jpeg compressed bgr8";
+                cv::imencode(".jpg", frame.image, msg->data,
+                             {cv::IMWRITE_JPEG_QUALITY, jpeg_quality_});
+                compressed_publisher_->publish(std::move(msg));
+            }
 
-            // Owned copy: frame.image aliases either the capture buffer or flipped_, and
+            // Owned copy: frame.image aliases the capture buffer, flipped_ or resized_, and
             // both are overwritten by the next iteration. The service callback runs on this
             // same thread (inside spin_some, below), so no lock is needed.
             frame.image.copyTo(last_frame_);
             last_frame_stamp_ = frame.header.stamp;
 
             rclcpp::spin_some(get_node_base_interface());
-            if (rate_)
-            {
-                rate_->sleep();
-            }
         }
         capture_.release();
     }
@@ -292,6 +403,24 @@ private:
             return;
         }
 
+        if (photo_source_ == "isapi")
+        {
+            std::string error;
+            if (take_isapi_photo(path, *response, error))
+            {
+                return;
+            }
+            if (!photo_fallback_to_stream_)
+            {
+                response->success = false;
+                response->message = "ISAPI snapshot failed: " + error;
+                RCLCPP_ERROR(get_logger(), "take_photo failed: %s", response->message.c_str());
+                return;
+            }
+            RCLCPP_WARN(get_logger(), "ISAPI snapshot failed (%s); saving the stream frame",
+                        error.c_str());
+        }
+
         if (last_frame_.empty())
         {
             response->success = false;
@@ -335,6 +464,95 @@ private:
                     rclcpp::Time(last_frame_stamp_).seconds(), path.c_str());
     }
 
+    // Ask the camera for a fresh JPEG and save it. Returns false with the reason in
+    // error, leaving response untouched, so the caller can fall back to the stream.
+    bool take_isapi_photo(const std::string &path,
+                          hk_camera_interfaces::srv::TakePhoto::Response &response,
+                          std::string &error)
+    {
+        const std::string url = "http://" + host_ + ":" + std::to_string(http_port_) +
+                                "/ISAPI/Streaming/channels/" + std::to_string(photo_channel_) +
+                                "/picture";
+        CURL *curl = curl_easy_init();
+        if (curl == nullptr)
+        {
+            error = "curl initialization failed";
+            return false;
+        }
+        std::vector<uchar> body;
+        const auto requested = now();
+        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_ANY);
+        curl_easy_setopt(curl, CURLOPT_USERNAME, username_.c_str());
+        curl_easy_setopt(curl, CURLOPT_PASSWORD, password_.c_str());
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(photo_timeout_ * 1000));
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_bytes);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+        const CURLcode code = curl_easy_perform(curl);
+        long status = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        curl_easy_cleanup(curl);
+        if (code != CURLE_OK)
+        {
+            error = curl_easy_strerror(code);
+            return false;
+        }
+        if (status != 200 || body.size() < 4 || body[0] != 0xFF || body[1] != 0xD8)
+        {
+            error = "HTTP " + std::to_string(status) + ", " + std::to_string(body.size()) +
+                    " bytes, not a JPEG";
+            return false;
+        }
+
+        cv::Mat image = cv::imdecode(body, cv::IMREAD_COLOR);
+        if (image.empty())
+        {
+            error = "the camera JPEG could not be decoded";
+            return false;
+        }
+        bool written = false;
+        try
+        {
+            if (flip_code_ == kNoFlip && has_jpeg_extension(path))
+            {
+                // Keep the camera's own JPEG: no second compression
+                FILE *file = std::fopen(path.c_str(), "wb");
+                if (file != nullptr)
+                {
+                    written = std::fwrite(body.data(), 1, body.size(), file) == body.size();
+                    written = (std::fclose(file) == 0) && written;
+                }
+            }
+            else
+            {
+                if (flip_code_ != kNoFlip)
+                {
+                    cv::Mat flipped;
+                    cv::flip(image, flipped, flip_code_);
+                    image = flipped;
+                }
+                written = cv::imwrite(path, image);
+            }
+        }
+        catch (const cv::Exception &e)
+        {
+            error = std::string("could not encode the image: ") + e.what();
+            return false;
+        }
+        if (!written)
+        {
+            error = "could not write '" + path + "'";
+            return false;
+        }
+        response.success = true;
+        response.message = "Image saved to " + path;
+        response.stamp = requested;
+        RCLCPP_INFO(get_logger(), "Photo (ISAPI snapshot %dx%d, requested at %.3fs) saved to %s",
+                    image.cols, image.rows, requested.seconds(), path.c_str());
+        return true;
+    }
+
     std::string host_;
     int port_;
     std::string username_;
@@ -348,17 +566,29 @@ private:
     double reconnect_delay_s_;
     double max_reconnect_delay_s_;
     double publish_rate_;
+    int output_width_{0};
+    int output_height_{0};
+    bool publish_raw_{true};
+    int jpeg_quality_{80};
     int consecutive_failures_{0};
 
     cv::VideoCapture capture_;
     cv::Mat flipped_;
+    cv::Mat resized_;
     // Most recently published frame, kept for the take_photo service. Empty until the
     // first frame arrives and released again whenever the stream drops.
     cv::Mat last_frame_;
     builtin_interfaces::msg::Time last_frame_stamp_;
     image_transport::Publisher publisher_;
+    rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_publisher_;
     rclcpp::Service<hk_camera_interfaces::srv::TakePhoto>::SharedPtr photo_service_;
-    std::unique_ptr<rclcpp::Rate> rate_;
+    std::chrono::duration<double> publish_period_{0.0};
+    std::chrono::steady_clock::time_point next_publish_{};
+    std::string photo_source_;
+    int photo_channel_{101};
+    int http_port_{80};
+    double photo_timeout_{5.0};
+    bool photo_fallback_to_stream_{true};
 };
 
 int main(int argc, char **argv)

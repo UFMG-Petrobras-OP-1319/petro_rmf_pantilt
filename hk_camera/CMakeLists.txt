@@ -134,6 +134,7 @@ ament_target_dependencies(hk_camera_rtsp_pub
 )
 target_link_libraries(hk_camera_rtsp_pub
   ${OpenCV_LIBRARIES}
+  CURL::libcurl # ISAPI snapshots for take_photo
 )
 list(APPEND INSTALL_TARGETS hk_camera_rtsp_pub)
 
