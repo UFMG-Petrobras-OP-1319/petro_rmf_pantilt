@@ -10,6 +10,8 @@
 //   ~/absolute     geometry_msgs/Vector3  absolute position: x=azimuth (deg), y=elevation (deg), z=zoom
 //   pan_camera_cmd   std_msgs/Float64     joint setpoint for pan_joint (rad), as the fleet sends it
 //   tilt_camera_cmd  std_msgs/Float64     joint setpoint for tilt_joint (rad)
+//   zoom_camera_cmd  std_msgs/Float64     optical zoom factor (1.0 = no magnification), sent
+//                                         with the joint setpoints; converted to ISAPI units
 //   ~/joint_states   sensor_msgs/JointState  (published) pan_joint/tilt_joint read back from the camera
 //
 // The joint topics speak the same joint space as the simulated robot model, so the fleet
@@ -79,6 +81,8 @@ public:
         // Joint-space bridge. Empty topic names disable it.
         pan_cmd_topic_ = declare_parameter<std::string>("pan_cmd_topic", "pan_camera_cmd");
         tilt_cmd_topic_ = declare_parameter<std::string>("tilt_cmd_topic", "tilt_camera_cmd");
+        // Optical zoom factor for the joint bridge. Empty disables it.
+        zoom_cmd_topic_ = declare_parameter<std::string>("zoom_cmd_topic", "zoom_camera_cmd");
         pan_joint_name_ = declare_parameter<std::string>("pan_joint_name", "pan_joint");
         tilt_joint_name_ = declare_parameter<std::string>("tilt_joint_name", "tilt_joint");
         // Keep older camera deployments opt-in. Scout's tested DS-2DE2A404IW-DE3
@@ -151,6 +155,12 @@ public:
             tilt_cmd_sub_ = create_subscription<std_msgs::msg::Float64>(
                 tilt_cmd_topic_, 10,
                 [this](const std_msgs::msg::Float64::SharedPtr msg) { on_joint_cmd(tilt_target_, *msg); });
+            if (!zoom_cmd_topic_.empty())
+            {
+                zoom_cmd_sub_ = create_subscription<std_msgs::msg::Float64>(
+                    zoom_cmd_topic_, 10,
+                    [this](const std_msgs::msg::Float64::SharedPtr msg) { on_zoom_cmd(*msg); });
+            }
             // The fleet publishes pan and tilt as two messages; collecting them for one
             // cycle sends a single absolute move instead of two
             bridge_timer_ = create_wall_timer(50ms, [this] { send_joint_target(); });
@@ -190,6 +200,7 @@ public:
                 pan_target_ = home_pan_rad_;
                 tilt_target_ = home_tilt_rad_;
                 target_zoom_ = home_zoom_;
+                commanded_zoom_ = home_zoom_;
                 target_pending_ = true;
                 response->success = true;
                 response->message = "home target accepted; monitor stamped joint_position for arrival";
@@ -245,6 +256,10 @@ private:
         const int zoom = to_isapi_speed(msg.linear.x, zoom_scale_);
 
         last_cmd_time_ = now();
+        if (zoom != 0)
+        {
+            commanded_zoom_.reset();
+        }
 
         // Teleop-style nodes resend the same command at a fixed rate. ISAPI continuous
         // motion latches until a stop is sent, so resending only wastes HTTP round-trips.
@@ -316,7 +331,29 @@ private:
             return;
         }
         target = msg.data;
-        target_zoom_.reset();
+        target_pending_ = true;
+    }
+
+    // Zoom of an inspection task, as an optical zoom factor. It is clamped to this
+    // camera's zoom_min/zoom_max and kept for the following joint moves, so a pan or
+    // tilt setpoint arriving in a later bridge cycle does not undo it while the lens
+    // is still travelling (the readback lags the command).
+    void on_zoom_cmd(const std_msgs::msg::Float64 &msg)
+    {
+        if (!std::isfinite(msg.data) || msg.data <= 0.0)
+        {
+            RCLCPP_ERROR(get_logger(), "Ignoring invalid PTZ zoom target %f", msg.data);
+            return;
+        }
+        const double zoom =
+            hk_camera::clamp_zoom(msg.data, mapping_.limits.zoom_min, mapping_.limits.zoom_max);
+        if (zoom != msg.data)
+        {
+            RCLCPP_WARN(get_logger(), "Zoom %.2fx clamped to %.2fx (zoom_min %.2f, zoom_max %.2f)",
+                        msg.data, zoom, mapping_.limits.zoom_min, mapping_.limits.zoom_max);
+        }
+        target_zoom_ = zoom;
+        commanded_zoom_ = zoom;
         target_pending_ = true;
     }
 
@@ -345,6 +382,7 @@ private:
         pan_target_ = msg.x;
         tilt_target_ = msg.y;
         target_zoom_ = msg.z;
+        commanded_zoom_ = msg.z;
         target_pending_ = true;
     }
 
@@ -390,8 +428,10 @@ private:
         }
         target_pending_ = false;
 
-        // Keep the zoom the camera is at; absoluteZoom is required in the request
-        const double zoom = target_zoom_.value_or(measured_ ? measured_->zoom : 1.0);
+        // absoluteZoom is required in the request: use the zoom asked for now, else the
+        // last one commanded through the bridge, else keep the zoom the camera is at
+        const double zoom = target_zoom_.value_or(
+            commanded_zoom_.value_or(measured_ ? measured_->zoom : 1.0));
         hk_camera::IsapiPosition position;
         try
         {
@@ -417,9 +457,9 @@ private:
         {
             RCLCPP_INFO(get_logger(),
                         "Joint move: pan %.3f rad, tilt %.3f rad -> azimuth %.1f deg, "
-                        "elevation %.1f deg",
+                        "elevation %.1f deg, zoom %.1fx",
                         joints.pan_rad, joints.tilt_rad, position.azimuth_deg,
-                        position.elevation_deg);
+                        position.elevation_deg, position.zoom);
         }
     }
 
@@ -485,7 +525,7 @@ private:
         // zoom is 1~1000 for a 0.1x~100x multiplier
         const long azimuth = std::lround(position.azimuth_deg * 10.0) % 3600;
         const long elevation = std::clamp(std::lround(position.elevation_deg * 10.0), -900L, 900L);
-        const long zoom = std::clamp(std::lround(position.zoom * 10.0), 10L, 1000L);
+        const long zoom = hk_camera::legacy_absolute_zoom(position.zoom);
         return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                "<PTZData><AbsoluteHigh>"
                "<elevation>" + std::to_string(elevation) + "</elevation>"
@@ -603,6 +643,7 @@ private:
     std::string base_url_;
     std::string pan_cmd_topic_;
     std::string tilt_cmd_topic_;
+    std::string zoom_cmd_topic_;
     std::string pan_joint_name_;
     std::string tilt_joint_name_;
     std::string joint_absolute_api_;
@@ -617,6 +658,9 @@ private:
     std::optional<double> pan_target_;
     std::optional<double> tilt_target_;
     std::optional<double> target_zoom_;
+    // Last zoom commanded explicitly (zoom topic, joint_absolute, return_home); cleared
+    // when teleop zooms continuously, so the camera's own zoom is kept again.
+    std::optional<double> commanded_zoom_;
     bool target_pending_{false};
     std::optional<hk_camera::IsapiPosition> measured_;
     std::optional<double> measured_at_;
@@ -633,6 +677,7 @@ private:
     rclcpp::TimerBase::SharedPtr watchdog_;
     rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr pan_cmd_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr tilt_cmd_sub_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr zoom_cmd_sub_;
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr joint_position_pub_;
     rclcpp::TimerBase::SharedPtr bridge_timer_;

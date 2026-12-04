@@ -523,6 +523,7 @@ Set in the `hk_camera_ptz` section of
 | `command_timeout` | `0.5` | Seconds without `cmd_vel` before auto-stop; `0` disables |
 | `http_timeout` | `2.0` | Per-request HTTP timeout in seconds |
 | `pan_cmd_topic` / `tilt_cmd_topic` | `pan_camera_cmd` / `tilt_camera_cmd` | Joint setpoints (rad); empty disables the joint bridge |
+| `zoom_cmd_topic` | `zoom_camera_cmd` | Optical zoom factor (`Float64`, 1.0 = no magnification) sent with the joint setpoints by `pan_tilt_inspection` tasks; clamped to `zoom_min`/`zoom_max` and converted to ISAPI units (`/absolute`: tenths, 10 = 1x; `/absoluteEx`: the factor). Kept for later joint moves until teleop zooms. Empty disables it |
 | `pan_joint_name` / `tilt_joint_name` | `pan_joint` / `tilt_joint` | Names in the published `JointState` |
 | `pan_sign` / `tilt_sign` | `1.0` | Sign of the joint relative to ISAPI azimuth / elevation (calibrate) |
 | `pan_offset_deg` / `tilt_offset_deg` | `0.0` | ISAPI azimuth / elevation when the joint is 0 (calibrate) |
@@ -665,7 +666,7 @@ before use.
 | `hk_camera_server` | yes | — | service `/save_image` |
 | `hk_camera_client` | no | — | calls `/save_image` |
 | `hk_camera_rtsp_pub` | no | `hk_camera/rgb` (`Image`, BGR8; relative, follows the node namespace) | service `~/take_photo` |
-| `hk_camera_ptz` | no | `~/joint_states` (`JointState`, polled from the camera) | `~/cmd_vel`, `~/goto_preset`, `~/absolute`, `pan_camera_cmd`, `tilt_camera_cmd` |
+| `hk_camera_ptz` | no | `~/joint_states` (`JointState`, polled from the camera) | `~/cmd_vel`, `~/goto_preset`, `~/absolute`, `pan_camera_cmd`, `tilt_camera_cmd`, `zoom_camera_cmd` |
 | `image_snapshot` (package `image_snapshot`) | no | — | `image_topic`; service `~/take_photo` |
 
 The `*_test` / `*_test_reliable` pairs exist to benchmark DDS throughput (see below);

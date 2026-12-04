@@ -79,6 +79,20 @@ inline std::string absolute_ex_body(const IsapiPosition &position)
     return body.str();
 }
 
+// Zoom units. Tasks and topics speak an optical zoom factor (1.0 = no magnification).
+// The legacy /absolute (AbsoluteHigh) payload and the PTZ status readback carry
+// absoluteZoom as an integer in tenths of that factor (10 = 1x, ISAPI range 1~1000);
+// /absoluteEx (PTZAbsoluteEx) carries the factor itself (see absolute_ex_body).
+inline double clamp_zoom(double factor, double zoom_min, double zoom_max)
+{
+    return std::clamp(factor, zoom_min, zoom_max);
+}
+
+inline long legacy_absolute_zoom(double factor)
+{
+    return std::clamp(std::lround(factor * 10.0), 10L, 1000L);
+}
+
 inline double deg_to_rad(double deg) { return deg * M_PI / 180.0; }
 inline double rad_to_deg(double rad) { return rad * 180.0 / M_PI; }
 

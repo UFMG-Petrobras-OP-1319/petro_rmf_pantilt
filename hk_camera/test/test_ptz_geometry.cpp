@@ -154,3 +154,25 @@ TEST(PtzGeometry, ExtendedCommandRejectsNonfiniteTargets)
     EXPECT_THROW(hk_camera::absolute_ex_body({160.0, 0.0, nan}), std::invalid_argument);
     EXPECT_THROW(hk_camera::absolute_ex_body({160.0, 0.0, 0.0}), std::invalid_argument);
 }
+
+TEST(PtzGeometry, ZoomFactorIsClampedToTheLensRange)
+{
+    EXPECT_DOUBLE_EQ(hk_camera::clamp_zoom(2.5, 1.0, 4.0), 2.5);
+    EXPECT_DOUBLE_EQ(hk_camera::clamp_zoom(0.5, 1.0, 4.0), 1.0);
+    EXPECT_DOUBLE_EQ(hk_camera::clamp_zoom(32.0, 1.0, 4.0), 4.0);
+}
+
+TEST(PtzGeometry, LegacyAbsoluteZoomIsInTenthsOfTheFactor)
+{
+    EXPECT_EQ(hk_camera::legacy_absolute_zoom(1.0), 10);
+    EXPECT_EQ(hk_camera::legacy_absolute_zoom(2.5), 25);
+    EXPECT_EQ(hk_camera::legacy_absolute_zoom(32.0), 320);
+    EXPECT_EQ(hk_camera::legacy_absolute_zoom(0.5), 10);
+    EXPECT_EQ(hk_camera::legacy_absolute_zoom(500.0), 1000);
+}
+
+TEST(PtzGeometry, AbsoluteExCarriesTheZoomFactorItself)
+{
+    const auto body = hk_camera::absolute_ex_body({160.0, 15.0, 2.5});
+    EXPECT_NE(body.find("<absoluteZoom>2.5</absoluteZoom>"), std::string::npos);
+}
