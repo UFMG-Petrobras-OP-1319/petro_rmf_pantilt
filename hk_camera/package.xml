@@ -17,7 +17,14 @@
   <depend>image_transport</depend>
   <depend>geometry_msgs</depend>
   <depend>libcurl-dev</depend>
+  <depend>libopencv-dev</depend>
   <depend>hk_camera_interfaces</depend>
+
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
